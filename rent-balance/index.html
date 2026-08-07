@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>双人通勤均衡找房 · MVP</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  #panel {
+    position: absolute; top: 12px; left: 12px; z-index: 100;
+    width: 320px; max-height: calc(100% - 24px); overflow: auto;
+    background: rgba(255,255,255,.96); border-radius: 12px;
+    padding: 14px 16px; box-shadow: 0 6px 24px rgba(0,0,0,.15);
+    font-size: 13px; line-height: 1.5;
+  }
+  #panel h1 { font-size: 16px; margin: 0 0 8px; }
+  #panel .row { margin-bottom: 10px; }
+  #panel label { display: block; color: #555; margin-bottom: 3px; font-size: 12px; }
+  #panel input, #panel select {
+    width: 100%; padding: 7px 9px; border: 1px solid #ddd; border-radius: 7px; font-size: 13px;
+  }
+  #panel button {
+    width: 100%; padding: 9px; border: 0; border-radius: 8px; cursor: pointer;
+    background: #2563eb; color: #fff; font-size: 14px; font-weight: 600;
+  }
+  #panel button:disabled { background: #9bb6e8; cursor: not-allowed; }
+  #panel .hint { color: #888; font-size: 11px; margin-top: 4px; }
+  #panel .legend { margin-top: 8px; font-size: 12px; }
+  #panel .legend span { display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+  #status { margin-top: 10px; font-size: 12px; color: #2563eb; min-height: 16px; }
+  #map { width: 100%; height: 100%; }
+  .note { color:#999; font-size:11px; border-top:1px solid #eee; padding-top:8px; margin-top:10px; }
+</style>
+</head>
+<body>
+<div id="panel">
+  <h1>双人通勤均衡找房 · MVP</h1>
+
+  <div class="row">
+    <label>高德 Web 端 JS API Key</label>
+    <input id="key" placeholder="先填 key，再点「加载地图」" />
+    <div class="hint">申请：<a href="https://lbs.amap.com/dev/key/app" target="_blank">lbs.amap.com</a> → 创建「Web端(JS API)」key</div>
+  </div>
+  <div class="row"><button id="loadBtn">加载地图</button></div>
+
+  <div class="row"><label>公司 A 地址</label><input id="addrA" value="北京市海淀区中关村" /></div>
+  <div class="row"><label>公司 B 地址</label><input id="addrB" value="北京市朝阳区国贸" /></div>
+  <div class="row">
+    <label>通勤方式</label>
+    <select id="mode"><option value="driving">驾车</option><option value="transit">公交/地铁</option></select>
+  </div>
+  <div class="row"><label>每人可接受通勤时长（分钟）</label><input id="maxMin" type="number" value="40" min="5" max="120" /></div>
+  <div class="row"><button id="runBtn" disabled>计算双赢区域</button></div>
+
+  <div class="legend">
+    <div><span style="background:#3b82f6"></span>公司 A 通勤圈</div>
+    <div><span style="background:#22c55e"></span>公司 B 通勤圈</div>
+    <div><span style="background:#ef4444"></span>双赢区域（交集）</div>
+  </div>
+  <div id="status"></div>
+
+  <div class="note">
+    说明：MVP 用「径向采样 + 驾车路径规划」生成等时圈，再用 turf.js 求交集。
+    切换百度/Mapbox 只需替换 <code>commuteTime()</code> 实现，等时圈算法不变。
+  </div>
+</div>
+<div id="map"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@turf/turf@6/turf.min.js"></script>
+<script>
+  let map = null;
+  let polygons = []; // 当前绘制的多边形
+
+  const $ = id => document.getElementById(id);
+  const setStatus = msg => $('status').textContent = msg;
+
+  // 动态加载高德 JS API（运行时填 key）
+  function loadAMap(key) {
+    return new Promise((resolve, reject) => {
+      if (window.AMap) return resolve();
+      const s = document.createElement('script');
+      s.src = `https://webapi.amap.com/maps?v=2.0&key=${encodeURIComponent(key)}&plugin=AMap.Geocoder,AMap.Driving,AMap.Transfer`;
+      s.onload = () => resolve();
+      s.onerror = () => reject(new Error('高德脚本加载失败，检查 key/网络'));
+      document.head.appendChild(s);
+    });
+  }
+
+  $('loadBtn').addEventListener('click', async () => {
+    const key = $('key').value.trim();
+    if (!key) return setStatus('请先填入高德 key');
+    $('loadBtn').disabled = true;
+    setStatus('加载地图中…');
+    try {
+      await loadAMap(key);
+      map = new AMap.Map('map', { zoom: 11, viewMode: '2D' });
+      $('runBtn').disabled = false;
+      setStatus('地图就绪，填好两个地址后点「计算双赢区域」');
+    } catch (e) {
+      setStatus(e.message);
+    } finally {
+      $('loadBtn').disabled = false;
+    }
+  });
+
+  $('runBtn').addEventListener('click', run);
+
+  // —— provider 抽象：单点通勤时长（秒）。切换地图 provider 只改这里 ——
+  // mode: 'driving' | 'transit'；transit 需 adcode 指定起点城市（同城）
+  function commuteTime(fromLngLat, toLngLat, mode, adcode) {
+    return new Promise((resolve) => {
+      if (mode === 'transit') {
+        const transfer = new AMap.Transfer({
+          city: adcode, // 公交规划限定同城市
+          policy: AMap.TransferPolicy.LEAST_TIME
+        });
+        transfer.search(
+          [{ lng: fromLngLat[0], lat: fromLngLat[1] }, { lng: toLngLat[0], lat: toLngLat[1] }],
+          (status, result) => {
+            if (status === 'complete' && result.plans && result.plans[0]) {
+              resolve(result.plans[0].time); // 秒
+            } else {
+              resolve(Infinity);
+            }
+          }
+        );
+      } else {
+        const driving = new AMap.Driving({ policy: AMap.DrivingPolicy.LEAST_TIME, show: false, map: null });
+        driving.search(
+          [{ lng: fromLngLat[0], lat: fromLngLat[1] }, { lng: toLngLat[0], lat: toLngLat[1] }],
+          (status, result) => {
+            if (status === 'complete' && result.routes && result.routes[0]) {
+              resolve(result.routes[0].time); // 秒
+            } else {
+              resolve(Infinity); // 路径不通视为不可达
+            }
+          }
+        );
+      }
+    });
+  }
+
+  // 地址 → { lngLat:[lng,lat], adcode }
+  function geocode(address) {
+    return new Promise((resolve, reject) => {
+      const geo = new AMap.Geocoder({ city: '全国' });
+      geo.getLocation(address, (status, result) => {
+        if (status === 'complete' && result.geocodes && result.geocodes[0]) {
+          const g = result.geocodes[0];
+          resolve({ lngLat: [g.location.getLng(), g.location.getLat()], adcode: g.adcode });
+        } else {
+          reject(new Error('地址解析失败：' + address));
+        }
+      });
+    });
+  }
+
+  // 简易并发池
+  async function mapLimit(items, limit, fn) {
+    const ret = new Array(items.length);
+    let i = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (i < items.length) {
+        const idx = i++;
+        try { ret[idx] = await fn(items[idx], idx); }
+        catch (e) { ret[idx] = { error: e }; }
+      }
+    });
+    await Promise.all(workers);
+    return ret;
+  }
+
+  // 等时圈：以 center 为圆心，沿 8 个角度 × N 个距离档采样，
+  // 每个角度取「最远且通勤时长 ≤ maxSeconds」的采样点作为边界点，连成多边形。
+  async function computeIsochrone(centerLngLat, maxSeconds, mode, adcode) {
+    const angles = [0, 45, 90, 135, 180, 225, 270, 315];
+    // 公交通达范围比驾车小且沿轨道呈星状，距离档更密、上限更低
+    const distances = mode === 'transit'
+      ? [0.5, 1, 1.5, 2, 3, 4, 5, 6, 7, 8, 10, 12]
+      : [1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20]; // km
+    const tasks = [];
+    for (const ang of angles) {
+      for (const d of distances) {
+        const dest = turf.destination(turf.point(centerLngLat), d, ang, { units: 'kilometers' })
+          .geometry.coordinates;
+        tasks.push({ ang, d, dest });
+      }
+    }
+    setStatus(`采样 ${tasks.length} 个点（共2轮，${mode === 'transit' ? '公交' : '驾车'}）…`);
+    const results = await mapLimit(tasks, 6, async t => {
+      const sec = await commuteTime(centerLngLat, t.dest, mode, adcode);
+      return { ...t, sec };
+    });
+    // 每角度取最远达标点
+    const bestByAngle = {};
+    for (const r of results) {
+      if (r.sec <= maxSeconds) {
+        if (!bestByAngle[r.ang] || r.d > bestByAngle[r.ang].d) bestByAngle[r.ang] = r;
+      }
+    }
+    // 边界点按角度顺序；整角度不达标则用中心点收缩，保证多边形闭合
+    const ring = angles.map(a => bestByAngle[a] ? bestByAngle[a].dest : centerLngLat);
+    ring.push(ring[0]); // 闭合
+    return turf.polygon([ring]);
+  }
+
+  function drawPolygon(feature, stroke, fill, fillOpacity) {
+    const path = feature.geometry.coordinates[0].map(c => [c[0], c[1]]);
+    const p = new AMap.Polygon({
+      path, strokeColor: stroke, strokeWeight: 2,
+      fillColor: fill, fillOpacity
+    });
+    map.add(p);
+    polygons.push(p);
+  }
+
+  async function run() {
+    if (!map) return;
+    $('runBtn').disabled = true;
+    // 清除旧图层
+    polygons.forEach(p => map.remove(p));
+    polygons = [];
+    try {
+      const addrA = $('addrA').value.trim();
+      const addrB = $('addrB').value.trim();
+      const maxMin = parseInt($('maxMin').value, 10);
+      const mode = $('mode').value;
+      if (!addrA || !addrB || !maxMin) return setStatus('请补全地址和时长');
+      const maxSec = maxMin * 60;
+
+      setStatus('解析地址 A…');
+      const A = await geocode(addrA);
+      setStatus('解析地址 B…');
+      const B = await geocode(addrB);
+      if (mode === 'transit' && A.adcode && B.adcode
+          && A.adcode.slice(0, 4) !== B.adcode.slice(0, 4)) {
+        return setStatus('公交模式要求两公司在同城，请改地址或切驾车');
+      }
+
+      setStatus('计算 A 通勤圈…');
+      const polyA = await computeIsochrone(A.lngLat, maxSec, mode, A.adcode);
+      setStatus('计算 B 通勤圈…');
+      const polyB = await computeIsochrone(B.lngLat, maxSec, mode, B.adcode);
+
+      const inter = turf.intersect(polyA, polyB);
+
+      drawPolygon(polyA, '#3b82f6', '#3b82f6', 0.15);
+      drawPolygon(polyB, '#22c55e', '#22c55e', 0.15);
+      if (inter) {
+        drawPolygon(inter, '#ef4444', '#ef4444', 0.4);
+        const areaKm2 = (turf.area(inter) / 1e6).toFixed(1);
+        setStatus(`完成！双赢区域约 ${areaKm2} km²（红色高亮）`);
+        map.setFitView(polygons);
+      } else {
+        setStatus('两人通勤圈无交集，尝试调大可接受时长');
+        map.setFitView(polygons);
+      }
+    } catch (e) {
+      setStatus('出错：' + e.message);
+    } finally {
+      $('runBtn').disabled = false;
+    }
+  }
+</script>
+</body>
+</html>
